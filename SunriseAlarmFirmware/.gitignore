@@ -1,0 +1,15 @@
+# Arduino/ESP32 build files
+*.hex
+*.elf
+*.bin
+build/
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Libraries (if copied locally)
+libraries/
+

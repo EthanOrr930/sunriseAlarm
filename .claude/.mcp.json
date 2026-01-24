@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "apple-docs": {
+      "command": "node",
+      "args": ["/Users/ethanorr/Documents/Projects/SunriseAlarm/apple-docs-mcp/dist/index.js"]
+    }
+  }
+}
