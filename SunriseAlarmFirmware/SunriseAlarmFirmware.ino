@@ -10,9 +10,11 @@
  * Features:
  * - BLE connectivity to iOS app
  * - Sunrise LED effect with configurable duration
- * - Deep sleep for battery preservation
+ * - Light sleep for battery preservation (keeps RTC time across sleep)
  * - Shake to wake (tilt switch triggers BLE advertising)
  * - AlarmKit integration (alarm sounds on phone)
+ * - Time tracked via the ESP32 RTC clock (seeded by the phone over BLE), so
+ *   the alarm survives long idle periods that wiped the old RAM counter.
  *
  * Pin Configuration (ESP32-C3 Super Mini):
  * - GPIO 0: Battery ADC (voltage divider)
@@ -25,6 +27,15 @@
 #include <BLEUtils.h>
 #include <BLE2902.h>
 #include <esp_sleep.h>
+#include <driver/gpio.h>
+#include <time.h>
+#include <sys/time.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
+
+#ifndef FIRMWARE_VERSION
+#define FIRMWARE_VERSION "0.0.0-dev"   // overridden by the build flag / CI
+#endif
 
 // ============== PIN DEFINITIONS (ESP32-C3 Super Mini) ==============
 #define LED_PIN 3           // GPIO3 - LED for sunrise effect (PWM)
@@ -46,6 +57,9 @@
 #define TIME_CHAR_UUID                    "12345678-1234-5678-1234-56789ABCDEF7"
 #define ALARM_TONE_CHAR_UUID              "12345678-1234-5678-1234-56789ABCDEF8"
 #define ALARM_STATUS_CHAR_UUID            "12345678-1234-5678-1234-56789ABCDEF9"
+#define FW_VERSION_CHAR_UUID              "12345678-1234-5678-1234-56789ABCDEFB"  // read: firmware version string
+#define OTA_CONTROL_CHAR_UUID             "12345678-1234-5678-1234-56789ABCDEFC"  // write+notify: OTA control/acks
+#define OTA_DATA_CHAR_UUID                "12345678-1234-5678-1234-56789ABCDEFD"  // write-no-response: firmware bytes
 
 // ============== BLE VARIABLES ==============
 BLEServer* pServer = nullptr;
@@ -57,11 +71,21 @@ BLECharacteristic* pBatteryChar = nullptr;
 BLECharacteristic* pTimeChar = nullptr;
 BLECharacteristic* pAlarmToneChar = nullptr;
 BLECharacteristic* pAlarmStatusChar = nullptr;
+BLECharacteristic* pFwVersionChar = nullptr;
+BLECharacteristic* pOtaControlChar = nullptr;
+BLECharacteristic* pOtaDataChar = nullptr;
 
 bool deviceConnected = false;
 bool oldDeviceConnected = false;
 bool bleAdvertising = false;
+bool bleInitialized = false;            // BLE stack is torn down while idle so light sleep can engage
 unsigned long bleAdvertiseStartTime = 0;
+
+// ============== LIGHT SLEEP ==============
+// While idle the device light-sleeps in short ticks, waking on the tilt switch
+// (shake) or the timer. RAM + the RTC clock survive, so time is never lost.
+const uint64_t LIGHT_SLEEP_TICK_US = 1000000ULL;   // 1s wake cadence to re-check the alarm
+unsigned long lastGpioWakeTime = 0;                // stay awake briefly after a shake to count triggers
 
 // BLE advertising timeouts
 const unsigned long BLE_ADVERTISE_TIMEOUT_SHAKE = 60000;   // 1 minute when shaken awake
@@ -86,7 +110,6 @@ RTC_DATA_ATTR uint8_t rtc_alarmMinute = 45;
 RTC_DATA_ATTR uint8_t rtc_sunriseDuration = 15;        // minutes
 RTC_DATA_ATTR uint8_t rtc_alarmTone = 0;               // 0-2 (tone selection for phone)
 RTC_DATA_ATTR bool rtc_alarmEnabled = true;
-RTC_DATA_ATTR bool rtc_wakeForAlarm = false;           // True if waking for scheduled alarm
 RTC_DATA_ATTR bool rtc_alarmFiredThisCycle = false;    // True after alarm fires, reset when new alarm set
 
 // ============== ALARM STATE (runtime) ==============
@@ -126,6 +149,33 @@ const uint8_t SNOOZE_SUNRISE_DURATION = 10;  // 10 minute sunrise during snooze
 // Resets on each boot/connection - user must press "Confirm Alarm" each time
 bool alarmConfirmedThisSession = false;
 
+// ============== OTA (firmware update over BLE) ==============
+// The phone downloads firmware.bin from a GitHub Release and streams it here in
+// chunks; we flash it into the inactive OTA slot via Update.h and reboot.
+bool otaInProgress = false;
+uint32_t otaTotalSize = 0;
+uint32_t otaBytesReceived = 0;
+uint32_t otaLastAckBytes = 0;
+const uint32_t OTA_ACK_INTERVAL = 3072;  // notify progress every ~3KB (flow-control credit)
+
+// Post-OTA rollback guard: a freshly flashed image boots in PENDING_VERIFY. If
+// the phone doesn't send CONFIRM_HEALTHY within this window we force a rollback.
+bool otaPendingValidation = false;
+unsigned long otaValidationDeadline = 0;
+const unsigned long OTA_VALIDATION_TIMEOUT = 5UL * 60UL * 1000UL;  // 5 minutes
+
+// OTA control opcodes (phone -> device)
+#define OTA_OP_BEGIN            0x01
+#define OTA_OP_END              0x02
+#define OTA_OP_ABORT            0x03
+#define OTA_OP_CONFIRM_HEALTHY  0x04
+// OTA control notifications (device -> phone)
+#define OTA_ACK_BEGIN     0x10
+#define OTA_ACK_PROGRESS  0x11
+#define OTA_ACK_END       0x12
+#define OTA_ACK_CONFIRM   0x13
+#define OTA_ERR           0x1E
+
 // ============== FORWARD DECLARATIONS ==============
 void startSunrise();
 void startSunriseWithOffset(unsigned long elapsedMs);
@@ -136,10 +186,23 @@ void updateBatteryLevel();
 void notifyAlarmStatus();
 void startBLEAdvertising(WakeSource source);
 void stopBLEAdvertising();
-void enterDeepSleep();
-void enterDeepSleepUntilAlarm();
+void initBLE();
+void ensureBLEStarted();
+void shutdownBLE();
+bool deviceIsIdle();
+void enterIdleLightSleep();
+esp_sleep_wakeup_cause_t lightSleepTick();
+void updateTime();
+void checkAlarm();
 uint8_t readBatteryLevel();
 void checkAndStartPartialSunrise();
+void otaBegin(uint32_t totalSize, const uint8_t* md5, size_t md5Len);
+void otaEnd();
+void otaAbort(uint8_t errorCode);
+void otaConfirmHealthy();
+void otaSendControlNotify(uint8_t status, uint32_t value);
+void otaCheckPendingValidation();
+void otaServiceWatchdog();
 
 // ============== BLE CALLBACKS ==============
 class ServerCallbacks : public BLEServerCallbacks {
@@ -153,28 +216,15 @@ class ServerCallbacks : public BLEServerCallbacks {
     deviceConnected = false;
     Serial.println("BLE: Client disconnected");
 
-    // If alarm/snooze is active, restart advertising to allow reconnection
+    // If alarm/snooze is active, restart advertising to allow reconnection.
     if (sunriseActive || alarmSounding || isSnoozing) {
       Serial.println("Alarm/snooze active - restarting BLE advertising");
       delay(500);  // Brief delay before restarting
       startBLEAdvertising(WAKE_ALARM);
     } else {
-      // Stop advertising - user must shake to reconnect
+      // Just stop advertising. Tearing down BLE + sleeping must NOT happen from
+      // inside this callback (re-entrancy); loop()'s idle branch handles it.
       stopBLEAdvertising();
-
-      // If alarm already fired this cycle, just sleep until shaken
-      if (rtc_alarmFiredThisCycle) {
-        Serial.println("Alarm already fired - entering deep sleep until shaken");
-        enterDeepSleep();
-      }
-      // Go to sleep until alarm time (only if alarm hasn't fired yet)
-      else if (alarmState.alarmEnabled) {
-        Serial.println("Going to sleep until alarm");
-        enterDeepSleepUntilAlarm();
-      } else {
-        Serial.println("Alarm disabled - entering deep sleep");
-        enterDeepSleep();
-      }
     }
   }
 };
@@ -268,6 +318,15 @@ class TimeCallback : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* pChar) {
     uint8_t* data = pChar->getData();
     if (pChar->getLength() >= 3) {
+      // Seed the ESP32 RTC clock from the phone's wall-clock time. We encode it
+      // as seconds-since-midnight (the date is irrelevant for a daily alarm).
+      // The RTC then advances this value through light sleep, so the alarm no
+      // longer depends on a RAM counter that froze while asleep. The phone
+      // re-syncs on every connect, which zeroes out RTC drift.
+      time_t secsSinceMidnight = (time_t)data[0] * 3600 + (time_t)data[1] * 60 + data[2];
+      struct timeval tv = { .tv_sec = secsSinceMidnight, .tv_usec = 0 };
+      settimeofday(&tv, nullptr);
+
       currentTime.hours = data[0];
       currentTime.minutes = data[1];
       currentTime.seconds = data[2];
@@ -284,6 +343,55 @@ class AlarmToneCallback : public BLECharacteristicCallbacks {
       alarmState.alarmTone = data[0];
       rtc_alarmTone = data[0];
       Serial.printf("BLE: Alarm tone set to %d\n", alarmState.alarmTone);
+    }
+  }
+};
+
+// OTA control channel: phone writes opcodes, device notifies acks/progress/errors.
+class OtaControlCallback : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* pChar) {
+    uint8_t* data = pChar->getData();
+    size_t len = pChar->getLength();
+    if (len < 1) return;
+
+    switch (data[0]) {
+      case OTA_OP_BEGIN: {
+        // [op][uint32 size LE][16-byte md5]
+        if (len < 5) { otaAbort(1); break; }
+        uint32_t size = (uint32_t)data[1] | ((uint32_t)data[2] << 8) |
+                        ((uint32_t)data[3] << 16) | ((uint32_t)data[4] << 24);
+        const uint8_t* md5 = (len >= 21) ? &data[5] : nullptr;
+        otaBegin(size, md5, (len >= 21) ? 16 : 0);
+        break;
+      }
+      case OTA_OP_END:             otaEnd();            break;
+      case OTA_OP_ABORT:           otaAbort(0);         break;
+      case OTA_OP_CONFIRM_HEALTHY: otaConfirmHealthy(); break;
+    }
+  }
+};
+
+// OTA data channel: raw firmware bytes (write-without-response). Hot path - keep
+// it minimal and only notify progress every OTA_ACK_INTERVAL bytes as a credit.
+class OtaDataCallback : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* pChar) {
+    if (!otaInProgress) return;
+    uint8_t* data = pChar->getData();
+    size_t len = pChar->getLength();
+    if (len == 0) return;
+
+    size_t written = Update.write(data, len);
+    if (written != len) {
+      otaAbort(Update.getError());
+      return;
+    }
+    otaBytesReceived += written;
+
+    if (otaBytesReceived - otaLastAckBytes >= OTA_ACK_INTERVAL ||
+        otaBytesReceived >= otaTotalSize) {
+      otaLastAckBytes = otaBytesReceived;
+      otaSendControlNotify(OTA_ACK_PROGRESS, otaBytesReceived);
+      yield();  // let the BLE/flash tasks breathe so we don't trip the watchdog
     }
   }
 };
@@ -347,35 +455,18 @@ void setup() {
   // Initialize battery ADC
   pinMode(BATTERY_ADC_PIN, INPUT);
 
-  // Check if waking for alarm (timer wake)
-  if (wakeReason == ESP_SLEEP_WAKEUP_TIMER && rtc_wakeForAlarm) {
-    rtc_wakeForAlarm = false;
-
-    // Don't start alarm if it already fired this cycle - go back to sleep
-    if (rtc_alarmFiredThisCycle) {
-      Serial.println("Woke from timer but alarm already fired this cycle - going to shake-only sleep");
-      enterDeepSleep();  // Shake-only wake, no timer
-      return;
-    }
-
-    Serial.println("Woke for scheduled alarm - starting sunrise");
-    alarmConfirmedThisSession = true;  // Alarm was confirmed before sleep
-    initBLE();
-    startBLEAdvertising(WAKE_ALARM);  // Advertise immediately so phone can connect during sunrise
-    startSunrise();
-  }
-  // Check if waking from shake (GPIO wake)
-  else if (wakeReason == ESP_SLEEP_WAKEUP_GPIO) {
-    Serial.println("Woke from shake - starting BLE advertising");
-    rtc_wakeForAlarm = false;
-    initBLE();
-    startBLEAdvertising(WAKE_SHAKE);
-  }
-  else {
-    // Normal startup (first boot or manual reset)
-    initBLE();
+  // If we just booted a freshly flashed OTA image, arm the rollback watchdog
+  // and advertise immediately so the phone can reconnect, read the new version,
+  // and send CONFIRM_HEALTHY before the watchdog rolls us back.
+  otaCheckPendingValidation();
+  if (otaPendingValidation) {
+    startBLEAdvertising(WAKE_ALARM);
   }
 
+  // setup() only runs on a cold boot now (light sleep resumes inline in loop(),
+  // it does not reboot). Stay idle with BLE torn down so the very first loop()
+  // pass light-sleeps immediately; a shake brings BLE up, the timer tick fires
+  // the alarm. No wake-cause branching needed.
   lastSecond = millis();
   Serial.println("Setup complete - shake device to start BLE advertising");
 }
@@ -383,6 +474,9 @@ void setup() {
 // ============== MAIN LOOP ==============
 void loop() {
   unsigned long currentMillis = millis();
+
+  // Roll back if a freshly flashed OTA image was never confirmed healthy
+  otaServiceWatchdog();
 
   // Handle shake detection trigger
   if (shakeDetected) {
@@ -402,23 +496,16 @@ void loop() {
 
     unsigned long now = millis();
     if (now > bleAdvertiseStartTime && (now - bleAdvertiseStartTime) > timeout) {
-      // If alarm is sounding or snoozing, restart advertising to stay discoverable
-      if (alarmSounding || isSnoozing || sunriseActive) {
-        Serial.println("BLE advertising timeout - restarting for alarm loop");
+      // Keep advertising during an alarm or while a freshly flashed image is
+      // awaiting CONFIRM_HEALTHY from the phone.
+      if (alarmSounding || isSnoozing || sunriseActive || otaPendingValidation) {
+        Serial.println("BLE advertising timeout - restarting (alarm/OTA-validation)");
         bleAdvertiseStartTime = millis();  // Reset timer, keep advertising
       } else {
+        // Just stop advertising. loop()'s idle branch (below) tears down BLE
+        // and light-sleeps on the next pass.
         stopBLEAdvertising();
         Serial.println("BLE advertising timeout");
-
-        // Go to sleep - check if alarm already fired this cycle
-        if (rtc_alarmFiredThisCycle) {
-          Serial.println("Alarm already fired - sleeping until shaken");
-          enterDeepSleep();
-        } else if (alarmState.alarmEnabled) {
-          enterDeepSleepUntilAlarm();
-        } else {
-          enterDeepSleep();
-        }
       }
     }
   }
@@ -453,19 +540,28 @@ void loop() {
       case 'x': stopAlarm(); break;
       case 'b': startBLEAdvertising(WAKE_MANUAL); break;
       case 't': shakeDetected = true; break;
-      case 'd': enterDeepSleep(); break;
+      case 'd': stopBLEAdvertising(); break;  // force idle -> idle branch light-sleeps
       case 'v': Serial.printf("Battery: %d%%\n", readBatteryLevel()); break;
     }
+  }
+
+  // When nothing is happening, light-sleep one tick (keeps RTC time, wakes on
+  // shake or timer). This is the single sleep authority for the whole sketch.
+  if (deviceIsIdle()) {
+    enterIdleLightSleep();
   }
 }
 
 // ============== BLE FUNCTIONS ==============
 void initBLE() {
   BLEDevice::init("SunriseAlarm");
+  BLEDevice::setMTU(517);  // allow large writes for OTA (negotiated down per phone)
   pServer = BLEDevice::createServer();
   pServer->setCallbacks(new ServerCallbacks());
 
-  BLEService* pService = pServer->createService(BLEUUID(SERVICE_UUID), 30);
+  // Handle budget raised from 30 -> 50: 8 original chars + 3 OTA chars + their
+  // descriptors would overflow 30 and silently fail to create.
+  BLEService* pService = pServer->createService(BLEUUID(SERVICE_UUID), 50);
 
   // Alarm max brightness characteristic
   pAlarmMaxBrightnessChar = pService->createCharacteristic(
@@ -532,8 +628,30 @@ void initBLE() {
   uint8_t status = 0;
   pAlarmStatusChar->setValue(&status, 1);
 
+  // Firmware version characteristic (read) - app compares this for OTA
+  pFwVersionChar = pService->createCharacteristic(
+    FW_VERSION_CHAR_UUID,
+    BLECharacteristic::PROPERTY_READ
+  );
+  pFwVersionChar->setValue((uint8_t*)FIRMWARE_VERSION, strlen(FIRMWARE_VERSION));
+
+  // OTA control characteristic (write + notify)
+  pOtaControlChar = pService->createCharacteristic(
+    OTA_CONTROL_CHAR_UUID,
+    BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pOtaControlChar->setCallbacks(new OtaControlCallback());
+  pOtaControlChar->addDescriptor(new BLE2902());
+
+  // OTA data characteristic (write without response - the firmware byte stream)
+  pOtaDataChar = pService->createCharacteristic(
+    OTA_DATA_CHAR_UUID,
+    BLECharacteristic::PROPERTY_WRITE_NR
+  );
+  pOtaDataChar->setCallbacks(new OtaDataCallback());
+
   pService->start();
-  Serial.println("BLE service started");
+  Serial.printf("BLE service started (firmware %s)\n", FIRMWARE_VERSION);
 }
 
 void notifyAlarmStatus() {
@@ -554,6 +672,7 @@ void notifyAlarmStatus() {
 }
 
 void startBLEAdvertising(WakeSource source) {
+  ensureBLEStarted();  // BLE is torn down while idle; bring it up before advertising
   currentWakeSource = source;
   BLEAdvertising* pAdvertising = BLEDevice::getAdvertising();
   pAdvertising->addServiceUUID(SERVICE_UUID);
@@ -589,25 +708,120 @@ uint8_t readBatteryLevel() {
   return constrain((uint8_t)percentage, 0, 100);
 }
 
-// ============== TIME FUNCTIONS ==============
-void updateTime() {
-  currentTime.seconds++;
-  if (currentTime.seconds >= 60) {
-    currentTime.seconds = 0;
-    currentTime.minutes++;
-    if (currentTime.minutes >= 60) {
-      currentTime.minutes = 0;
-      currentTime.hours++;
-      if (currentTime.hours >= 24) {
-        currentTime.hours = 0;
-      }
+// ============== OTA FUNCTIONS ==============
+void otaSendControlNotify(uint8_t status, uint32_t value) {
+  if (!pOtaControlChar) return;
+  uint8_t payload[5] = {
+    status,
+    (uint8_t)(value & 0xFF), (uint8_t)((value >> 8) & 0xFF),
+    (uint8_t)((value >> 16) & 0xFF), (uint8_t)((value >> 24) & 0xFF)
+  };
+  pOtaControlChar->setValue(payload, sizeof(payload));
+  pOtaControlChar->notify();
+}
+
+void otaBegin(uint32_t totalSize, const uint8_t* md5, size_t md5Len) {
+  if (otaInProgress) Update.abort();
+
+  if (!Update.begin(totalSize, U_FLASH)) {
+    Serial.printf("OTA begin failed: %s\n", Update.errorString());
+    otaSendControlNotify(OTA_ERR, Update.getError());
+    return;
+  }
+  if (md5Len == 16) {
+    char md5Hex[33];
+    for (int i = 0; i < 16; i++) sprintf(&md5Hex[i * 2], "%02x", md5[i]);
+    Update.setMD5(md5Hex);
+  }
+  otaInProgress = true;
+  otaTotalSize = totalSize;
+  otaBytesReceived = 0;
+  otaLastAckBytes = 0;
+  Serial.printf("OTA begin: %u bytes\n", totalSize);
+  otaSendControlNotify(OTA_ACK_BEGIN, totalSize);
+}
+
+void otaEnd() {
+  if (!otaInProgress) { otaSendControlNotify(OTA_ERR, 0xFF); return; }
+
+  if (Update.end(true)) {  // true = verify size + MD5, then set boot partition
+    Serial.println("OTA complete - rebooting into new image");
+    otaSendControlNotify(OTA_ACK_END, otaBytesReceived);
+    delay(200);  // let the notify flush before reboot
+    esp_restart();
+  } else {
+    Serial.printf("OTA end failed: %s\n", Update.errorString());
+    otaInProgress = false;
+    otaSendControlNotify(OTA_ERR, Update.getError());
+  }
+}
+
+void otaAbort(uint8_t errorCode) {
+  if (otaInProgress) Update.abort();
+  otaInProgress = false;
+  otaBytesReceived = 0;
+  otaLastAckBytes = 0;
+  Serial.printf("OTA aborted (err %d)\n", errorCode);
+  otaSendControlNotify(OTA_ERR, errorCode);
+}
+
+void otaConfirmHealthy() {
+  // Phone reconnected and read the new version -> mark this image valid so the
+  // bootloader keeps it (cancels the pending rollback).
+  if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+    otaPendingValidation = false;
+    Serial.println("OTA image confirmed healthy - rollback cancelled");
+    otaSendControlNotify(OTA_ACK_CONFIRM, 0);
+  } else {
+    Serial.println("OTA confirm failed");
+    otaSendControlNotify(OTA_ERR, 0xFE);
+  }
+}
+
+void otaCheckPendingValidation() {
+  // Called once at boot. If we're running a freshly-flashed image that hasn't
+  // been confirmed yet, arm a watchdog that rolls back if no CONFIRM_HEALTHY arrives.
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  esp_ota_img_states_t state;
+  if (esp_ota_get_state_partition(running, &state) != ESP_OK) return;
+
+  if (state == ESP_OTA_IMG_PENDING_VERIFY) {
+    otaPendingValidation = true;
+    otaValidationDeadline = millis() + OTA_VALIDATION_TIMEOUT;
+    Serial.println("Booted a pending-verify OTA image - awaiting CONFIRM_HEALTHY");
+  }
+}
+
+void otaServiceWatchdog() {
+  if (!otaPendingValidation) return;
+  if ((long)(millis() - otaValidationDeadline) >= 0) {
+    Serial.println("OTA not confirmed in time - rolling back to previous image");
+    if (esp_ota_check_rollback_is_possible()) {
+      esp_ota_mark_app_invalid_rollback_and_reboot();  // does not return
+    } else {
+      otaPendingValidation = false;  // nothing to roll back to; drop the guard
     }
   }
 }
 
+// ============== TIME FUNCTIONS ==============
+void updateTime() {
+  // Derive the clock from the RTC (advances across light sleep) rather than
+  // hand-counting in loop(), which froze while asleep and lost the alarm.
+  // gmtime_r ignores timezone; we seeded the RTC with local seconds-since-midnight.
+  time_t now = time(nullptr);
+  struct tm t;
+  gmtime_r(&now, &t);
+  currentTime.hours = t.tm_hour % 24;   // wrap a multi-day epoch back to a daily clock
+  currentTime.minutes = t.tm_min;
+  currentTime.seconds = t.tm_sec;
+}
+
 void checkAlarm() {
-  // Only auto-start sunrise if alarm was confirmed this session
-  if (alarmState.alarmEnabled && alarmConfirmedThisSession && !sunriseActive) {
+  // Only auto-start sunrise if alarm was confirmed this session and it hasn't
+  // already fired this cycle (the latter guards against re-firing every second
+  // while the wall-clock sits inside the sunrise window).
+  if (alarmState.alarmEnabled && alarmConfirmedThisSession && !rtc_alarmFiredThisCycle && !sunriseActive) {
     int alarmMinutes = alarmState.alarmHour * 60 + alarmState.alarmMinute;
     int currentMinutes = currentTime.hours * 60 + currentTime.minutes;
     int sunriseStartMinutes = alarmMinutes - alarmState.sunriseDuration;
@@ -630,65 +844,74 @@ void checkAlarm() {
 }
 
 // ============== SLEEP FUNCTIONS ==============
-void enterDeepSleep() {
-  Serial.println("Entering deep sleep...");
-  analogWrite(LED_PIN, 0);
-  delay(100);
+// The device light-sleeps (not deep-sleeps) when idle so RAM + the RTC clock
+// survive and the alarm never loses time. BLE is torn down before sleeping so
+// the Bluetooth controller can't hold a power-management lock that would block
+// light sleep entry (and so each wake re-inits BLE fresh, like the old reboot).
 
-  // Configure wake on tilt switch - ESP32-C3 uses gpio wakeup
-  esp_deep_sleep_enable_gpio_wakeup(1ULL << TILT_SWITCH_PIN, ESP_GPIO_WAKEUP_GPIO_LOW);
-
-  esp_deep_sleep_start();
+void ensureBLEStarted() {
+  if (bleInitialized) return;
+  initBLE();
+  bleInitialized = true;
 }
 
-void enterDeepSleepUntilAlarm() {
-  // Calculate time until sunrise should start
-  int alarmMinutes = alarmState.alarmHour * 60 + alarmState.alarmMinute;
-  int currentMinutes = currentTime.hours * 60 + currentTime.minutes;
-  int sunriseStartMinutes = alarmMinutes - alarmState.sunriseDuration;
+void shutdownBLE() {
+  if (!bleInitialized) return;
+  if (bleAdvertising) stopBLEAdvertising();
+  BLEDevice::deinit(true);
+  bleInitialized = false;
+  // Pointers are now dangling - null them so guarded users (e.g. notifyAlarmStatus) bail out.
+  pServer = nullptr;
+  pAlarmMaxBrightnessChar = nullptr;
+  pAlarmTimeChar = nullptr;
+  pSunriseDurationChar = nullptr;
+  pCommandChar = nullptr;
+  pBatteryChar = nullptr;
+  pTimeChar = nullptr;
+  pAlarmToneChar = nullptr;
+  pAlarmStatusChar = nullptr;
+  pFwVersionChar = nullptr;
+  pOtaControlChar = nullptr;
+  pOtaDataChar = nullptr;
+}
 
-  if (sunriseStartMinutes < 0) sunriseStartMinutes += 24 * 60;
-
-  // Check if we're currently within the sunrise window
-  int minutesSinceSunriseStart = currentMinutes - sunriseStartMinutes;
-  if (minutesSinceSunriseStart < 0) minutesSinceSunriseStart += 24 * 60;
-
-  // If we're within the sunrise duration window, start a partial sunrise
-  if (alarmConfirmedThisSession && minutesSinceSunriseStart < alarmState.sunriseDuration && minutesSinceSunriseStart >= 0) {
-    unsigned long elapsedMs = (unsigned long)minutesSinceSunriseStart * 60 * 1000;
-    Serial.printf("Already in sunrise window (%d min elapsed), starting partial sunrise\n", minutesSinceSunriseStart);
-    startSunriseWithOffset(elapsedMs);
-    return;
+// Idle = nothing the device needs to stay awake for. After a shake (GPIO wake)
+// we stay awake for SHAKE_WINDOW so the ISR can count the full trigger pattern
+// instead of re-sleeping after the first edge.
+bool deviceIsIdle() {
+  if (deviceConnected || bleAdvertising || sunriseActive || alarmSounding ||
+      isSnoozing || otaInProgress || otaPendingValidation) {
+    return false;
   }
-
-  int minutesUntilSunrise = sunriseStartMinutes - currentMinutes;
-  if (minutesUntilSunrise <= 0) {
-    minutesUntilSunrise += 24 * 60;  // Next day
+  if (millis() - lastGpioWakeTime <= SHAKE_WINDOW) {
+    return false;
   }
+  return true;
+}
 
-  // Don't sleep if alarm is very soon (within 1 minute) and confirmed
-  if (alarmConfirmedThisSession && minutesUntilSunrise <= 1) {
-    Serial.println("Alarm starting soon, not sleeping");
-    startSunrise();
-    return;
-  }
+esp_sleep_wakeup_cause_t lightSleepTick() {
+  // Wake on the tilt switch going LOW (shake) or on the timer (re-check alarm).
+  // Light-sleep GPIO wake on the C3 uses gpio_wakeup_enable + the no-arg enabler.
+  gpio_wakeup_enable((gpio_num_t)TILT_SWITCH_PIN, GPIO_INTR_LOW_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+  esp_sleep_enable_timer_wakeup(LIGHT_SLEEP_TICK_US);
+  esp_light_sleep_start();  // returns inline after wake; RAM + RTC intact
+  return esp_sleep_get_wakeup_cause();
+}
 
-  uint64_t sleepTimeUs = (uint64_t)minutesUntilSunrise * 60 * 1000000;
-  Serial.printf("Sleeping for %d minutes until sunrise...\n", minutesUntilSunrise);
-
+void enterIdleLightSleep() {
+  shutdownBLE();
   analogWrite(LED_PIN, 0);
-  delay(100);
 
-  // Mark that we're waking for alarm
-  rtc_wakeForAlarm = true;
+  esp_sleep_wakeup_cause_t cause = lightSleepTick();
+  if (cause == ESP_SLEEP_WAKEUP_GPIO) {
+    lastGpioWakeTime = millis();  // keep awake long enough for the shake ISR to count
+  }
 
-  // Configure timer wake
-  esp_sleep_enable_timer_wakeup(sleepTimeUs);
-
-  // Also allow wake on tilt switch
-  esp_deep_sleep_enable_gpio_wakeup(1ULL << TILT_SWITCH_PIN, ESP_GPIO_WAKEUP_GPIO_LOW);
-
-  esp_deep_sleep_start();
+  // Refresh time from the RTC and fire the alarm if the window arrived while idle.
+  updateTime();
+  checkAlarm();
+  lastSecond = millis();  // resync the loop tick so it doesn't immediately double-fire
 }
 
 // ============== SUNRISE FUNCTIONS ==============
@@ -831,20 +1054,8 @@ void stopAlarm() {
 
   notifyAlarmStatus();
 
-  // Sleep if not connected
-  if (!deviceConnected) {
-    if (rtc_alarmFiredThisCycle) {
-      // Alarm completed - sleep until shaken, no timer
-      Serial.println("Alarm cycle complete - entering deep sleep until shaken");
-      enterDeepSleep();
-    } else if (alarmState.alarmEnabled) {
-      // No alarm was active (e.g., sync-stop from app) - sleep until next alarm
-      Serial.println("Going to sleep until alarm");
-      enterDeepSleepUntilAlarm();
-    } else {
-      enterDeepSleep();
-    }
-  }
+  // No sleep here. Clearing the flags above makes the device idle, so loop()'s
+  // idle branch tears down BLE and light-sleeps on its next pass.
 }
 
 void updateSunriseEffect() {

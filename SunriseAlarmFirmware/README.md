@@ -1,115 +1,51 @@
-# Mini Sunrise Alarm - ESP32-C6 Prototype
+# SunriseAlarm Firmware — ESP32-C3 Super Mini
 
-A prototype for a sunrise alarm clock using the Seeed Xiao ESP32-C6 module.
+BLE sunrise alarm firmware. Pairs with the SunriseAlarm iOS app. A single Arduino
+sketch (`SunriseAlarmFirmware.ino`) built with PlatformIO.
 
-## Hardware Components
+## Hardware
 
-- **Seeed Xiao ESP32-C6** - Main microcontroller
-- **0.91" OLED Display** (SSD1306, I2C, 128x32) - Time and status display
-- **MAX98357A I2S Audio Amplifier** - Audio playback for alarm sounds
-- **LED** - Sunrise simulation effect (PWM controlled on GPIO 1)
-- **Tilt Switch** - Shake detection for snooze/BLE advertising
+- **ESP32-C3 Super Mini** (4MB flash)
+- **LED** on GPIO 3 (PWM) — the sunrise light
+- **Tilt switch** on GPIO 5 (`INPUT_PULLUP`, wired to GND) — shake to wake
+- **Battery** on GPIO 0 via a 2:1 voltage divider — level reported over BLE
 
-## Wiring
+No display and no speaker: the alarm *sound* plays on the phone (AlarmKit); the
+device only drives the sunrise LED.
 
-### OLED Display (I2C)
-- **VCC** → 3.3V
-- **GND** → GND
-- **SDA** → GPIO 22 (D4)
-- **SCL** → GPIO 23 (D5)
+## How it works
 
-### MAX98357A I2S Audio Amplifier
-- **VIN** → 3.3V or 5V (check your module)
-- **GND** → GND
-- **BCLK** → GPIO 16 (D6)
-- **LRCLK/WS** → GPIO 17 (D7)
-- **DIN** → GPIO 18 (D8)
-- **GAIN** → Leave floating (9dB) or tie to GND (12dB) or VIN (15dB)
+- **BLE only.** The phone configures the alarm, syncs the clock, and triggers
+  OTA updates over BLE. There is no WiFi.
+- **Time.** The phone seeds the ESP32 RTC clock on every connect. The RTC keeps
+  counting through light sleep, so the alarm survives long idle periods.
+- **Light sleep.** When idle the device light-sleeps (~1–2 mA) in 1-second ticks,
+  waking on the tilt switch (shake) or the timer. RAM and the clock are retained.
+- **OTA.** New firmware is streamed over BLE into the inactive partition slot and
+  self-flashed with rollback protection. See the repo root README.
 
-### LED
-- **Anode** → GPIO 1 (D1/A1)
-- **Cathode** → GND (through appropriate resistor, typically 220Ω-1kΩ depending on LED)
+## Build & flash (PlatformIO)
 
-### Tilt Switch
-- One pin → GPIO 0 (D0/A0)
-- Other pin → GND
+```bash
+pio run -e esp32c3                 # build
+pio run -e esp32c3 -t upload       # flash over USB
+pio device monitor -b 115200       # serial logs
+```
 
-## Setup Instructions
+The sketch lives in the project root (Arduino IDE layout); `platformio.ini` sets
+`src_dir = .` so PlatformIO finds it.
 
-1. **Install Arduino IDE** with ESP32 board support:
-   - Add ESP32 board manager URL: `https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json`
-   - Install "esp32" by Espressif Systems
-   - Select board: **XIAO ESP32C6**
+## Partitions
 
-2. **Install Required Libraries**:
-   - Adafruit GFX Library
-   - Adafruit SSD1306
-   - Wire (usually included with ESP32)
+`partitions.csv` is a dual-slot OTA layout for 4MB flash (`app0`/`app1`,
+1.875 MB each). Required for OTA — a single-app layout cannot self-update.
 
-3. **Prepare Audio Files**:
-   - Convert alarm tones to 16-bit mono WAV at 22.05kHz:
-     ```bash
-     ffmpeg -i tone.mp3 -ar 22050 -ac 1 -acodec pcm_s16le -f wav sound1.wav
-     ```
-   - Create `data/` folder in project directory
-   - Place `sound1.wav` through `sound5.wav` in `data/` folder
-   - Upload LittleFS filesystem (Tools → ESP32 Sketch Data Upload)
+## Firmware version
 
-4. **Upload Code**:
-   - Connect ESP32-C6 via USB
-   - Select correct port in Arduino IDE
-   - Upload the sketch
+`FIRMWARE_VERSION` is reported over BLE and compared by the app. Local builds use
+the in-code `0.0.0-dev` default; CI injects the real version from the git tag.
 
-## Usage
+## Serial test commands (115200 baud)
 
-### Current Features (Prototype)
-
-- **Time Display**: Shows current time in 24-hour and 12-hour format
-- **Sunrise Effect**: Smooth LED brightness increase over 5 seconds
-- **Serial Interface**: Send 's' or 'S' via Serial Monitor to trigger sunrise effect
-
-### Testing
-
-1. Open Serial Monitor at 115200 baud
-2. Send 's' to start the sunrise effect
-3. Watch the LED gradually brighten over 5 seconds
-4. Time will update and display on OLED
-
-### Default Time
-
-The clock starts at **3:46 PM (15:46)** as set in the code. In the full version, this will sync with NTP (Network Time Protocol).
-
-## Future Enhancements
-
-- [ ] WiFi connection for NTP time synchronization
-- [ ] Alarm time setting via web interface/mobile app
-- [ ] Multiple alarm presets
-- [ ] Audio file selection and volume control
-- [ ] Gradual audio volume increase during sunrise
-- [ ] Snooze functionality
-
-## Important Notes
-
-1. **Pin Mapping**: Verify GPIO pin numbers match your ESP32-C6 board's actual pinout. The Seeed Xiao ESP32-C6 may have different pin assignments than standard ESP32-C6 modules.
-
-2. **Audio Files**: WAV files must be 16-bit mono at 22.05kHz sample rate. Use ffmpeg to convert from MP3 or other formats.
-
-3. **LED Power**: Ensure your LED and resistor combination is appropriate for the GPIO output current limits (typically 12mA per pin, use external transistor/mosfet for high-power LEDs).
-
-4. **I2C Address**: If your OLED doesn't use 0x3C, change `SCREEN_ADDRESS` in the code to match (common alternatives: 0x3D).
-
-5. **MAX98357A Power**: Use a solid 3.3V or 5V supply with short ground wires to avoid hiss/distortion. Add 100µF capacitor on VIN if needed.
-
-## Troubleshooting
-
-- **OLED not displaying**: Check I2C wiring and address (try 0x3C or 0x3D)
-- **LED not working**: Verify GPIO pin number and ensure proper resistor
-- **No audio**: Check MAX98357A wiring (BCLK, LRCLK, DIN) and power supply
-- **Audio distortion/hiss**: Add decoupling capacitor, shorten ground wires
-- **LittleFS mount failed**: Ensure partition scheme includes SPIFFS/LittleFS space
-- **Compilation errors**: Ensure all required libraries are installed
-
-## License
-
-Prototype code for personal use.
-
+`s` start sunrise · `z` snooze · `x` stop · `b` advertise · `t` simulate shake ·
+`d` force idle (light-sleep) · `v` print battery %
