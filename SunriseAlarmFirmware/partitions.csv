@@ -1,9 +1,11 @@
-# Custom partition table for SunriseAlarm
-# App: 1.5MB (enough for 777KB firmware with room to grow)
-# LittleFS: 2.3MB (enough for audio files)
-# Name,   Type, SubType, Offset,   Size,    Flags
-nvs,      data, nvs,     0x9000,   0x5000,
-otadata,  data, ota,     0xe000,   0x2000,
-app0,     app,  ota_0,   0x10000,  0x180000,
-spiffs,   data, spiffs,  0x190000, 0x260000,
-coredump, data, coredump,0x3F0000, 0x10000,
+# Dual-slot OTA partition table for SunriseAlarm (4MB flash)
+# Device no longer plays audio (handled on phone) -> spiffs shrunk, dual app slots added.
+# app0/app1 = 1.875MB each: firmware ~777KB today, huge headroom for WiFi+OTA growth.
+# If your ESP32-C3 is 8MB, you can enlarge app slots; this 4MB layout is also valid on 8MB.
+# Name,   Type, SubType,  Offset,   Size,     Flags
+nvs,      data, nvs,      0x9000,   0x5000,
+otadata,  data, ota,      0xe000,   0x2000,
+app0,     app,  ota_0,    0x10000,  0x1E0000,
+app1,     app,  ota_1,    0x1F0000, 0x1E0000,
+spiffs,   data, spiffs,   0x3D0000, 0x20000,
+coredump, data, coredump, 0x3F0000, 0x10000,

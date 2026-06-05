@@ -27,6 +27,11 @@ struct BLEConstants {
     static let alarmToneCharUUID = CBUUID(string: "12345678-1234-5678-1234-56789ABCDEF8")
     static let alarmStatusCharUUID = CBUUID(string: "12345678-1234-5678-1234-56789ABCDEF9")
 
+    // OTA firmware update (must match firmware)
+    static let firmwareVersionCharUUID = CBUUID(string: "12345678-1234-5678-1234-56789ABCDEFB")
+    static let otaControlCharUUID = CBUUID(string: "12345678-1234-5678-1234-56789ABCDEFC")
+    static let otaDataCharUUID = CBUUID(string: "12345678-1234-5678-1234-56789ABCDEFD")
+
     // Device name to scan for
     static let deviceName = "SunriseAlarm"
 
@@ -68,7 +73,7 @@ class BLEManager: NSObject {
 
     // CoreBluetooth objects
     private var centralManager: CBCentralManager?
-    private var peripheral: CBPeripheral?
+    var peripheral: CBPeripheral?  // internal: the OTA transport extension writes to it
     private var scanTimer: Timer?
 
     // Peripheral UUID storage for reconnection
@@ -105,11 +110,24 @@ class BLEManager: NSObject {
     private var alarmToneCharacteristic: CBCharacteristic?
     private var alarmStatusCharacteristic: CBCharacteristic?
 
+    // OTA state (transport logic lives in BLEManager+OTA.swift; properties must
+    // be non-private so that cross-file extension can reach them).
+    var deviceFirmwareVersion: String?
+    var otaTransferProgress: Double = 0
+    var firmwareVersionCharacteristic: CBCharacteristic?
+    var otaControlCharacteristic: CBCharacteristic?
+    var otaDataCharacteristic: CBCharacteristic?
+    var otaChunkSize: Int = 180
+    var otaControlContinuation: CheckedContinuation<UInt8, Error>?
+    var otaWriteReadyContinuation: CheckedContinuation<Void, Never>?
+    var otaVersionContinuation: CheckedContinuation<String, Error>?
+
     // Callbacks
     var onConnectionStateChanged: ((ConnectionState) -> Void)?
     var onBatteryLevelReceived: ((Int) -> Void)?
     var onAlarmStatusChanged: ((AlarmStatus) -> Void)?
     var onReadyToSync: (() -> Void)?
+    var onFirmwareVersionReceived: ((String) -> Void)?
 
     // Flag to track if we want to be scanning
     private var wantsToScan: Bool = false
@@ -369,6 +387,16 @@ class BLEManager: NSObject {
         timeCharacteristic = nil
         alarmToneCharacteristic = nil
         alarmStatusCharacteristic = nil
+        firmwareVersionCharacteristic = nil
+        otaControlCharacteristic = nil
+        otaDataCharacteristic = nil
+        // Fail any in-flight OTA wait so the transfer task doesn't hang on a
+        // dropped link. (An OTA-triggered reboot resolves its ack BEFORE the
+        // disconnect, so this only fires on an unexpected drop.)
+        otaControlContinuation?.resume(throwing: OTAError.disconnected)
+        otaControlContinuation = nil
+        otaWriteReadyContinuation?.resume()
+        otaWriteReadyContinuation = nil
         alarmStatus = .off
         connectionState = .disconnected
     }
@@ -515,6 +543,17 @@ extension BLEManager: CBPeripheralDelegate {
                     peripheral.setNotifyValue(true, for: characteristic)
                 }
                 peripheral.readValue(for: characteristic)
+            case BLEConstants.firmwareVersionCharUUID:
+                firmwareVersionCharacteristic = characteristic
+                peripheral.readValue(for: characteristic)
+            case BLEConstants.otaControlCharUUID:
+                otaControlCharacteristic = characteristic
+                if characteristic.properties.contains(.notify) {
+                    peripheral.setNotifyValue(true, for: characteristic)
+                }
+            case BLEConstants.otaDataCharUUID:
+                otaDataCharacteristic = characteristic
+                otaChunkSize = max(20, peripheral.maximumWriteValueLength(for: .withoutResponse))
             default:
                 break
             }
@@ -540,6 +579,21 @@ extension BLEManager: CBPeripheralDelegate {
                 alarmStatus = status
                 onAlarmStatusChanged?(status)
             }
+        } else if characteristic.uuid == BLEConstants.firmwareVersionCharUUID {
+            if let version = String(data: data, encoding: .utf8), !version.isEmpty {
+                deviceFirmwareVersion = version
+                onFirmwareVersionReceived?(version)
+                otaVersionContinuation?.resume(returning: version)
+                otaVersionContinuation = nil
+            }
+        } else if characteristic.uuid == BLEConstants.otaControlCharUUID {
+            handleOTAControlNotification(data)  // defined in BLEManager+OTA.swift
         }
+    }
+
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        // Resume the OTA writer when CoreBluetooth's outbound buffer drains.
+        otaWriteReadyContinuation?.resume()
+        otaWriteReadyContinuation = nil
     }
 }

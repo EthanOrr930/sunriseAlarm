@@ -1,7 +1,21 @@
+# macOS
 .DS_Store
+
+# Xcode
 *.xcuserstate
-xcuserdata/
+**/xcuserdata/**
+**/xcschememanagement.plist
 DerivedData/
+build/
 .build/
 *.swp
 *~
+
+# PlatformIO / firmware build artifacts
+.pio/
+*.bin
+littlefs.bin
+
+# Vendored tooling
+apple-docs-mcp/
+node_modules/
