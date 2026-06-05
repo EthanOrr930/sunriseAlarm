@@ -12,6 +12,7 @@ import AlarmKit
 struct MainView: View {
     @Bindable var alarmState: AlarmState
     var bleManager: BLEManager
+    var firmwareManager: FirmwareUpdateManager
     var isDebugMode: Bool = false
     private let alarmKitManager = AlarmKitManager.shared
 
@@ -22,6 +23,7 @@ struct MainView: View {
     // Edit sheet state
     @State private var showEditSheet = false
     @State private var showToneSheet = false
+    @State private var showFirmwareSheet = false
 
     // Computed time factor (0-1 representing time of day)
     private var timeOfDayFactor: Double {
@@ -46,7 +48,9 @@ struct MainView: View {
                 TopBarView(
                     alarmState: alarmState,
                     bleManager: bleManager,
-                    isDebugMode: isDebugMode
+                    firmwareManager: firmwareManager,
+                    isDebugMode: isDebugMode,
+                    onTapFirmware: { showFirmwareSheet = true }
                 )
                 .padding(.top, 8)
 
@@ -102,6 +106,12 @@ struct MainView: View {
                 }
             )
         }
+        .sheet(isPresented: $showFirmwareSheet) {
+            FirmwareUpdateSheet(
+                manager: firmwareManager,
+                deviceVersion: bleManager.deviceFirmwareVersion
+            )
+        }
     }
 
     private func setupBLECallbacks() {
@@ -134,7 +144,9 @@ struct MainView: View {
 struct TopBarView: View {
     @Bindable var alarmState: AlarmState
     var bleManager: BLEManager
+    var firmwareManager: FirmwareUpdateManager
     var isDebugMode: Bool = false
+    var onTapFirmware: () -> Void = {}
 
     var body: some View {
         HStack(spacing: 12) {
@@ -149,6 +161,18 @@ struct TopBarView: View {
                             bleManager.startScanning()
                         }
                     }
+            }
+
+            // Firmware version + update badge (only once the device reports a version)
+            if bleManager.deviceFirmwareVersion != nil || firmwareManager.updateAvailable {
+                FirmwareStatusView(
+                    firmwareManager: firmwareManager,
+                    deviceVersion: bleManager.deviceFirmwareVersion,
+                    onTap: {
+                        Haptics.light()
+                        onTapFirmware()
+                    }
+                )
             }
 
             // Battery indicator
@@ -687,16 +711,20 @@ struct TonePickerSheet: View {
 }
 
 #Preview("Normal Mode") {
+    let ble = BLEManager()
     MainView(
         alarmState: AlarmState(),
-        bleManager: BLEManager()
+        bleManager: ble,
+        firmwareManager: FirmwareUpdateManager(transport: ble)
     )
 }
 
 #Preview("Debug Mode") {
+    let ble = BLEManager()
     MainView(
         alarmState: AlarmState(),
-        bleManager: BLEManager(),
+        bleManager: ble,
+        firmwareManager: FirmwareUpdateManager(transport: ble),
         isDebugMode: true
     )
 }

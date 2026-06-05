@@ -10,13 +10,14 @@ import SwiftUI
 struct ContentView: View {
     @State private var alarmState = AlarmState()
     private var bleManager = BLEManager.shared  // Use shared instance for widget/intent compatibility
+    @State private var firmwareManager = FirmwareUpdateManager(transport: BLEManager.shared)
     @State private var isConnected = false
     @State private var debugModeActive = false
 
     var body: some View {
         Group {
             if isConnected || debugModeActive {
-                MainView(alarmState: alarmState, bleManager: bleManager, isDebugMode: debugModeActive)
+                MainView(alarmState: alarmState, bleManager: bleManager, firmwareManager: firmwareManager, isDebugMode: debugModeActive)
                     .transition(.opacity)
             } else {
                 ConnectionView(
@@ -66,6 +67,16 @@ struct ContentView: View {
         // Battery level callback
         bleManager.onBatteryLevelReceived = { level in
             alarmState.deviceBatteryLevel = level
+        }
+
+        // Firmware version received - check for an available OTA update (only
+        // when not already mid-update, so the post-reboot version read doesn't
+        // kick off a redundant check).
+        bleManager.onFirmwareVersionReceived = { [firmwareManager] version in
+            Task { @MainActor in
+                guard firmwareManager.otaPhase == .idle else { return }
+                await firmwareManager.checkForUpdate(currentVersion: version)
+            }
         }
 
         // Ready to sync - device just connected, sync alarm settings
@@ -137,6 +148,7 @@ struct ContentView: View {
 
 #Preview("Main Screen - Debug Mode") {
     let alarmState = AlarmState()
+    let ble = BLEManager.shared
 
-    MainView(alarmState: alarmState, bleManager: BLEManager.shared)
+    MainView(alarmState: alarmState, bleManager: ble, firmwareManager: FirmwareUpdateManager(transport: ble))
 }

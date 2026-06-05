@@ -1,0 +1,91 @@
+name: Firmware Release
+
+# Build the ESP32-C3 firmware and publish firmware.bin + version.json to a
+# GitHub Release. The iOS app fetches version.json from the latest release and
+# streams firmware.bin to the device over BLE (OTA).
+#
+# Trigger by pushing a version tag:   git tag v1.2.3 && git push origin v1.2.3
+# workflow_dispatch builds without publishing a release (smoke test).
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version for a manual (non-release) build'
+        required: false
+        default: '0.0.0-manual'
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${{ github.event.inputs.version }}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Building firmware version: ${VERSION}"
+
+      - name: Build firmware
+        env:
+          # Injected as a C string literal; the .ino #ifndef default is skipped.
+          PLATFORMIO_BUILD_FLAGS: -DFIRMWARE_VERSION=\"${{ steps.version.outputs.version }}\"
+        run: pio run -e esp32c3 -d SunriseAlarmFirmware
+
+      - name: Package release artifacts
+        id: package
+        run: |
+          BIN="SunriseAlarmFirmware/.pio/build/esp32c3/firmware.bin"
+          test -f "$BIN" || { echo "firmware.bin not found"; exit 1; }
+          mkdir -p dist
+          cp "$BIN" dist/firmware.bin
+          MD5=$(md5sum dist/firmware.bin | awk '{print $1}')
+          VERSION="${{ steps.version.outputs.version }}"
+          URL="https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/firmware.bin"
+          cat > dist/version.json <<EOF
+          {
+            "version": "${VERSION}",
+            "firmwareUrl": "${URL}",
+            "md5": "${MD5}",
+            "notes": "SunriseAlarm firmware ${VERSION}"
+          }
+          EOF
+          echo "Generated version.json:"
+          cat dist/version.json
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: |
+            dist/firmware.bin
+            dist/version.json
+
+      - name: Upload build artifacts (manual runs)
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ steps.version.outputs.version }}
+          path: dist/
