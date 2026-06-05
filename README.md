@@ -44,6 +44,8 @@ xcodebuild -project "SunriseAlarm/ .xcodeproj" -scheme SunriseAlarm \
 
 The repo must stay **public** so the app can fetch `version.json` unauthenticated. The manifest URL is hard-coded in `FirmwareUpdateManager.swift`.
 
+Only the repo owner can publish an OTA update (public ≠ writable; only write-access can publish a Release). Full process + access model: [docs/FIRMWARE_UPDATES.md](docs/FIRMWARE_UPDATES.md).
+
 ## Remote work via git worktrees
 
 Build artifacts (`.pio/`, `DerivedData/`, `*.bin`, `xcuserdata/`) are git-ignored, so each worktree is a clean, independent checkout.
