@@ -20,21 +20,16 @@ struct ConnectionView: View {
     @State private var showDebugToggle = false
     @State private var debugTapCount = 0
 
-    private var statusText: String {
-        switch bleManager.connectionState {
-        case .scanning:
-            return "Looking for your sunrise lamp..."
-        case .connecting:
-            return "Connecting..."
-        case .connected:
-            return "Connected!"
-        case .disconnected:
-            return "Shake your lamp to wake it up"
-        }
-    }
-
     private var isSearching: Bool {
         bleManager.connectionState == .scanning || bleManager.connectionState == .connecting
+    }
+
+    private var searchButtonText: String {
+        switch bleManager.connectionState {
+        case .scanning: "Searching..."
+        case .connecting: "Connecting..."
+        default: "Tap to retry"
+        }
     }
 
     var body: some View {
@@ -115,102 +110,101 @@ struct ConnectionView: View {
 
                 // Sleeping sun - simplified design
                 ZStack {
-                    // Outer glow
-                    Circle()
-                        .fill(
-                            RadialGradient(
-                                colors: [
-                                    SweetStartColors.sunOrange.opacity(0.25),
-                                    SweetStartColors.sunYellow.opacity(0.1),
-                                    Color.clear
-                                ],
-                                center: .center,
-                                startRadius: 60,
-                                endRadius: 160
+                    // Sun with rotation
+                    ZStack {
+                        // Outer glow
+                        Circle()
+                            .fill(
+                                RadialGradient(
+                                    colors: [
+                                        SweetStartColors.sunOrange.opacity(0.25),
+                                        SweetStartColors.sunYellow.opacity(0.1),
+                                        Color.clear
+                                    ],
+                                    center: .center,
+                                    startRadius: 60,
+                                    endRadius: 160
+                                )
                             )
-                        )
-                        .frame(width: 320, height: 320)
-                        .scaleEffect(pulseAnimation ? 1.08 : 1.0)
+                            .frame(width: 320, height: 320)
+                            .scaleEffect(pulseAnimation ? 1.08 : 1.0)
 
-                    // Sun body
-                    Circle()
-                        .fill(
-                            RadialGradient(
-                                colors: [
-                                    SweetStartColors.sunYellow,
-                                    SweetStartColors.sunOrange
-                                ],
-                                center: .topLeading,
-                                startRadius: 0,
-                                endRadius: 140
+                        // Sun body
+                        Circle()
+                            .fill(
+                                RadialGradient(
+                                    colors: [
+                                        SweetStartColors.sunYellow,
+                                        SweetStartColors.sunOrange
+                                    ],
+                                    center: .topLeading,
+                                    startRadius: 0,
+                                    endRadius: 140
+                                )
                             )
-                        )
-                        .frame(width: 160, height: 160)
-                        .shadow(color: SweetStartColors.sunOrange.opacity(0.5), radius: 40, x: 0, y: 10)
+                            .frame(width: 160, height: 160)
+                            .shadow(color: SweetStartColors.sunOrange.opacity(0.5), radius: 40, x: 0, y: 10)
 
-                    // Sleeping face - minimal zen style
-                    VStack(spacing: 12) {
-                        // Closed eyes (simple curves)
-                        HStack(spacing: 32) {
-                            ClosedEyeShape()
-                                .stroke(SweetStartColors.textPrimary.opacity(0.5), lineWidth: 3)
-                                .frame(width: 22, height: 10)
+                        // Sleeping face - minimal zen style
+                        VStack(spacing: 12) {
+                            // Closed eyes (simple curves)
+                            HStack(spacing: 32) {
+                                ClosedEyeShape()
+                                    .stroke(SweetStartColors.textPrimary.opacity(0.5), lineWidth: 3)
+                                    .frame(width: 22, height: 10)
 
-                            ClosedEyeShape()
-                                .stroke(SweetStartColors.textPrimary.opacity(0.5), lineWidth: 3)
-                                .frame(width: 22, height: 10)
+                                ClosedEyeShape()
+                                    .stroke(SweetStartColors.textPrimary.opacity(0.5), lineWidth: 3)
+                                    .frame(width: 22, height: 10)
+                            }
+
+                            // Small peaceful smile
+                            Path { path in
+                                path.move(to: CGPoint(x: 0, y: 0))
+                                path.addQuadCurve(
+                                    to: CGPoint(x: 20, y: 0),
+                                    control: CGPoint(x: 10, y: 6)
+                                )
+                            }
+                            .stroke(SweetStartColors.textPrimary.opacity(0.4), lineWidth: 2.5)
+                            .frame(width: 20, height: 8)
                         }
+                        .offset(y: -5)
 
-                        // Small peaceful smile
-                        Path { path in
-                            path.move(to: CGPoint(x: 0, y: 0))
-                            path.addQuadCurve(
-                                to: CGPoint(x: 20, y: 0),
-                                control: CGPoint(x: 10, y: 6)
-                            )
+                        // Pulse rings when searching
+                        if isSearching {
+                            ForEach(0..<3, id: \.self) { index in
+                                Circle()
+                                    .stroke(
+                                        SweetStartColors.sunOrange.opacity(0.3 - Double(index) * 0.08),
+                                        lineWidth: 2
+                                    )
+                                    .frame(width: 180 + CGFloat(index) * 50, height: 180 + CGFloat(index) * 50)
+                                    .scaleEffect(pulseAnimation ? 1.15 : 1.0)
+                                    .opacity(pulseAnimation ? 0 : 0.8)
+                            }
                         }
-                        .stroke(SweetStartColors.textPrimary.opacity(0.4), lineWidth: 2.5)
-                        .frame(width: 20, height: 8)
                     }
-                    .offset(y: -5)
+                    .rotationEffect(.degrees(isAnimating ? -7 : 7))
 
-                    // Floating Zs animation
+                    // Floating Zs animation (independent of sun rotation)
                     FloatingZsView()
                         .offset(x: 70, y: -60)
-
-                    // Pulse rings when searching
-                    if isSearching {
-                        ForEach(0..<3, id: \.self) { index in
-                            Circle()
-                                .stroke(
-                                    SweetStartColors.sunOrange.opacity(0.3 - Double(index) * 0.08),
-                                    lineWidth: 2
-                                )
-                                .frame(width: 180 + CGFloat(index) * 50, height: 180 + CGFloat(index) * 50)
-                                .scaleEffect(pulseAnimation ? 1.15 : 1.0)
-                                .opacity(pulseAnimation ? 0 : 0.8)
-                        }
-                    }
                 }
                 .offset(y: floatOffset)
-                .rotationEffect(.degrees(isAnimating ? -2 : 2))
 
                 Spacer()
                     .frame(height: 40)
 
                 // Title and status
-                VStack(spacing: 12) {
-                    Text("Please shake the alarm clock to wake it up.")
+                VStack(spacing: 4) {
+                    Text("Shake your alarm")
                         .font(.system(size: 22, weight: .semibold, design: .rounded))
                         .foregroundColor(SweetStartColors.textOnDark)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
 
-                    Text(statusText)
-                        .font(SweetStartTypography.body)
-                        .foregroundColor(SweetStartColors.textOnDark.opacity(0.7))
-                        .multilineTextAlignment(.center)
-                        .animation(.none, value: statusText)
+                    Text("to wake it up.")
+                        .font(.system(size: 19, weight: .regular, design: .rounded))
+                        .foregroundColor(SweetStartColors.textOnDark)
                 }
 
                 Spacer()
@@ -234,7 +228,7 @@ struct ConnectionView: View {
                                 .frame(width: 8, height: 8)
                         }
 
-                        Text(isSearching ? "Searching..." : "Tap to retry")
+                        Text(searchButtonText)
                             .font(SweetStartTypography.subheadline)
                             .foregroundColor(SweetStartColors.textOnDark.opacity(0.9))
                     }
@@ -448,30 +442,31 @@ struct CloudShape: Shape {
 // MARK: - Floating Zs View
 
 struct FloatingZsView: View {
+    private let cycleDuration: Double = 2.4
+
     var body: some View {
         ZStack {
-            // Three Z letters with different sizes, speeds, and trajectories
-            // Each one drifts independently to the top-right
+            // Three Z letters that stay synchronized
             FloatingZ(
                 size: 20,
-                duration: 2.8,
+                duration: cycleDuration,
                 startDelay: 0,
-                driftX: 25,
-                driftY: -40
+                driftX: 20,
+                driftY: -45
             )
             FloatingZ(
                 size: 15,
-                duration: 2.2,
-                startDelay: 0.9,
-                driftX: 18,
-                driftY: -55
+                duration: cycleDuration,
+                startDelay: cycleDuration / 3,
+                driftX: 20,
+                driftY: -45
             )
             FloatingZ(
                 size: 11,
-                duration: 1.8,
-                startDelay: 1.6,
-                driftX: 12,
-                driftY: -70
+                duration: cycleDuration,
+                startDelay: (cycleDuration / 3) * 2,
+                driftX: 20,
+                driftY: -45
             )
         }
     }
@@ -489,9 +484,6 @@ struct FloatingZ: View {
     @State private var opacity: Double = 0
     @State private var scale: CGFloat = 0.5
 
-    // Unique cycle time for each Z (asynchronous)
-    private var cycleTime: Double { duration + 0.5 }
-
     var body: some View {
         Text("z")
             .font(.system(size: size, weight: .bold, design: .rounded))
@@ -505,10 +497,9 @@ struct FloatingZ: View {
                     startAnimationCycle()
                 }
 
-                // Set up repeating timer for subsequent cycles
-                // Each Z has its own timer with unique timing
-                Timer.scheduledTimer(withTimeInterval: cycleTime + startDelay, repeats: false) { _ in
-                    Timer.scheduledTimer(withTimeInterval: cycleTime, repeats: true) { _ in
+                // Repeat on a fixed interval matching the duration
+                Timer.scheduledTimer(withTimeInterval: duration + startDelay, repeats: false) { _ in
+                    Timer.scheduledTimer(withTimeInterval: duration, repeats: true) { _ in
                         startAnimationCycle()
                     }
                 }
